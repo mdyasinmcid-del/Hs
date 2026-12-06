@@ -1,0 +1,155 @@
+
+name: AI Smarter - Auto Render
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'ai-smarter-remotion.zip'
+      - '.github/workflows/render.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-smarter-render
+  cancel-in-progress: true
+
+jobs:
+  render:
+    name: Install, Validate and Render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install FFmpeg and ZIP Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg unzip
+
+      - name: Validate and Extract Project
+        run: |
+          set -e
+
+          test -s ai-smarter-remotion.zip
+          unzip -t ai-smarter-remotion.zip
+
+          mkdir -p work
+          unzip -q ai-smarter-remotion.zip -d work
+
+          test -f work/ai-smarter/package.json
+          test -f work/ai-smarter/src/entry.ts
+          test -f work/ai-smarter/src/Main.tsx
+          test -f work/ai-smarter/src/Root.tsx
+          test -s work/ai-smarter/public/voiceover.mp3
+          test -s work/ai-smarter/public/v.srt
+
+          for f in impact chime pop pop_b pluck_b tick whoosh pluck click; do
+            test -s "work/ai-smarter/public/sfx/$f.wav"
+          done
+
+      - name: Install Project Dependencies
+        working-directory: work/ai-smarter
+        run: |
+          npm install --no-audit --no-fund --no-progress
+
+      - name: Install Remotion Browser
+        working-directory: work/ai-smarter
+        run: npx remotion browser ensure
+
+      - name: TypeScript Validation
+        working-directory: work/ai-smarter
+        run: npm run typecheck
+
+      - name: Prepare Render Directories
+        working-directory: work/ai-smarter
+        run: |
+          mkdir -p out
+          ffmpeg -v error -i public/voiceover.mp3 -f null -
+
+      - name: Render Remotion Video
+        working-directory: work/ai-smarter
+        run: |
+          npx remotion render \
+            src/entry.ts Main \
+            out/rendered.mp4 \
+            --codec=h264 \
+            --crf=18 \
+            --pixel-format=yuv420p \
+            --gl=swangle \
+            --concurrency=2
+
+      - name: Verify Original Render
+        working-directory: work/ai-smarter
+        run: |
+          set -e
+          test -s out/rendered.mp4
+
+          ffprobe -v error \
+            -select_streams v:0 \
+            -show_entries stream=codec_name,width,height,r_frame_rate,pix_fmt \
+            -of default=noprint_wrappers=1 \
+            out/rendered.mp4
+
+          ffprobe -v error \
+            -select_streams a:0 \
+            -show_entries stream=codec_name,sample_rate,channels \
+            -of default=noprint_wrappers=1 \
+            out/rendered.mp4
+
+      - name: Encode CapCut Compatible MP4
+        working-directory: work/ai-smarter
+        run: |
+          ffmpeg -y -i out/rendered.mp4 \
+            -map 0:v:0 \
+            -map 0:a:0 \
+            -c:v libx264 \
+            -preset veryfast \
+            -crf 18 \
+            -profile:v high \
+            -level:v 4.1 \
+            -pix_fmt yuv420p \
+            -r 30 \
+            -fps_mode cfr \
+            -c:a aac \
+            -b:a 192k \
+            -ar 48000 \
+            -ac 2 \
+            -af apad \
+            -shortest \
+            -movflags +faststart \
+            out/ai-smarter-final.mp4
+
+      - name: Full Video Decode Test
+        working-directory: work/ai-smarter
+        run: |
+          set -e
+
+          test -s out/ai-smarter-final.mp4
+
+          ffprobe -v error \
+            -show_entries format=duration,size \
+            -show_entries stream=codec_name,width,height,pix_fmt,r_frame_rate,sample_rate,channels \
+            -of json \
+            out/ai-smarter-final.mp4
+
+          ffmpeg -v error \
+            -i out/ai-smarter-final.mp4 \
+            -f null -
+
+      - name: Upload Final Video
+        uses: actions/upload-artifact@v4
+        with:
+          name: AI-Smarter-Final-Video
+          path: work/ai-smarter/out/ai-smarter-final.mp4
+          if-no-files-found: error
+          retention-days: 7
+          
